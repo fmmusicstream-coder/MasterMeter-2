@@ -8,7 +8,13 @@ MasterMeterProcessor::MasterMeterProcessor()
       apvts (*this, nullptr, "STATE", createLayout())
 {
     for (auto& b : bandDb) b = -100.f;
+    {
+        const float defRef[4] = { -3.8f, -3.2f, -14.0f, -23.5f };
+        for (size_t k = 0; k < 4; ++k) bandRef[k] = defRef[k];
+    }
     for (auto& s : scope) s = 0.f;
+    for (auto& s : specNow) s = -100.f;
+    for (auto& s : specAvg) s = -100.f;
     histCount.assign ((size_t) histBins, 0);
     histEnergy.assign ((size_t) histBins, 0.0);
 }
@@ -74,10 +80,17 @@ void MasterMeterProcessor::resetState()
     std::fill (histCount.begin(), histCount.end(), 0LL);
     std::fill (histEnergy.begin(), histEnergy.end(), 0.0);
     samplePkHold = truePkHold = 0.0;
+    envL = envR = 0.0;
+    inClip = tpWasOver = phaseWasBad = false;
     sLR = sLL = sRR = sMM = sSS = 0.0;
     for (auto& e : bandE) e = 0.0;
+    fftIdx = 0;
+    for (auto& s : specNow) s = -100.f;
+    for (auto& s : specAvg) s = -100.f;
     momentaryLufs = shortTermLufs = integratedLufs = -100.f;
     samplePeakDb = truePeakDb = -100.f;
+    levelL = levelR = -100.f;
+    clipCount = 0; tpOverCount = 0; phaseEvents = 0;
 }
 
 void MasterMeterProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
@@ -95,9 +108,9 @@ void MasterMeterProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
 
     juce::dsp::ProcessSpec spec { sr, (juce::uint32) maxBlock, 1 };
     lr1.prepare (spec); lr2.prepare (spec); lr3.prepare (spec);
-    lr1.setCutoffFrequency (150.0f);
-    lr2.setCutoffFrequency (1500.0f);
-    lr3.setCutoffFrequency (6000.0f);
+    lr1.setCutoffFrequency (120.0f);
+    lr2.setCutoffFrequency (2000.0f);
+    lr3.setCutoffFrequency (7500.0f);
 
     corrCoef = std::exp (-1.0 / (0.3 * sr));
     bandCoef = std::exp (-1.0 / (0.5 * sr));
@@ -152,18 +165,51 @@ void MasterMeterProcessor::endSubBlock()
     }
 }
 
-void MasterMeterProcessor::processTruePeak (const float* l, const float* r, int n)
+double MasterMeterProcessor::processTruePeak (const float* l, const float* r, int n)
 {
     scratch.copyFrom (0, 0, l, n);
     scratch.copyFrom (1, 0, r, n);
     juce::dsp::AudioBlock<float> block (scratch.getArrayOfWritePointers(), 2, (size_t) n);
     auto up = os->processSamplesUp (block); // 4x sobremuestreo
 
+    double mx = 0.0;
     for (size_t ch = 0; ch < up.getNumChannels(); ++ch)
     {
         const float* p = up.getChannelPointer (ch);
         for (size_t i = 0; i < up.getNumSamples(); ++i)
-            truePkHold = juce::jmax (truePkHold, (double) std::abs (p[i]));
+            mx = juce::jmax (mx, (double) std::abs (p[i]));
+    }
+    truePkHold = juce::jmax (truePkHold, mx);
+    return mx;
+}
+
+void MasterMeterProcessor::computeSpectrum()
+{
+    std::copy (fftFifo.begin(), fftFifo.end(), fftData.begin());
+    std::fill (fftData.begin() + fftSize, fftData.end(), 0.0f);
+    window.multiplyWithWindowingTable (fftData.data(), (size_t) fftSize);
+    fft.performFrequencyOnlyForwardTransform (fftData.data());
+
+    const float scale = 4.0f / (float) fftSize;
+    for (int p = 0; p < specPoints; ++p)
+    {
+        const double fLo = 20.0 * std::pow (1000.0, ((double) p - 0.5) / (double) (specPoints - 1));
+        const double fHi = 20.0 * std::pow (1000.0, ((double) p + 0.5) / (double) (specPoints - 1));
+        const int b0 = juce::jlimit (1, fftSize / 2 - 1, (int) std::floor (fLo * (double) fftSize / sr));
+        const int b1 = juce::jlimit (1, fftSize / 2 - 1, (int) std::ceil  (fHi * (double) fftSize / sr));
+
+        float m = 0.0f;
+        for (int b = b0; b <= b1; ++b)
+            m = juce::jmax (m, fftData[(size_t) b]);
+
+        const float db = juce::Decibels::gainToDecibels (m * scale, -100.0f);
+
+        const float oldNow = specNow[(size_t) p].load();
+        const float nv = (oldNow <= -99.f || db > oldNow) ? db : oldNow * 0.85f + db * 0.15f;
+        specNow[(size_t) p].store (nv);
+
+        const float oldAvg = specAvg[(size_t) p].load();
+        specAvg[(size_t) p].store (oldAvg <= -99.f ? db : oldAvg * 0.97f + db * 0.03f);
     }
 }
 
@@ -180,12 +226,24 @@ void MasterMeterProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
 
     const float* l = buffer.getReadPointer (0);
     const float* r = buffer.getReadPointer (nch > 1 ? 1 : 0);
+    const int mode = specMode.load (std::memory_order_relaxed);
+
+    double pkL = 0.0, pkR = 0.0;
 
     for (int i = 0; i < n; ++i)
     {
         const double xl = l[i], xr = r[i];
+        const double axl = std::abs (xl), axr = std::abs (xr);
 
-        samplePkHold = juce::jmax (samplePkHold, std::abs (xl), std::abs (xr));
+        samplePkHold = juce::jmax (samplePkHold, axl, axr);
+        pkL = juce::jmax (pkL, axl);
+        pkR = juce::jmax (pkR, axr);
+
+        // Clips (muestras a 0 dBFS o mas); una racha seguida cuenta como uno
+        const bool clipping = axl >= 0.99999 || axr >= 0.99999;
+        if (clipping && ! inClip)
+            clipCount.fetch_add (1);
+        inClip = clipping;
 
         // Loudness (ponderacion K)
         const double kl = hp[0].process (shelf[0].process (xl));
@@ -220,18 +278,47 @@ void MasterMeterProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
         const double b = 1.0 - bandCoef;
         for (int k = 0; k < 4; ++k)
             bandE[k] = bandCoef * bandE[k] + b * (double) bands[k] * (double) bands[k];
+
+        // Espectro: mezcla (L+R) o lateral (L-R)
+        fftFifo[(size_t) fftIdx++] = (float) (mode == 0 ? mid : side);
+        if (fftIdx >= fftSize)
+        {
+            computeSpectrum();
+            fftIdx = 0;
+        }
     }
 
     // True peak en bloques
+    double blockTp = 0.0;
     for (int off = 0; off < n; off += maxBlock)
-        processTruePeak (l + off, r + off, juce::jmin (maxBlock, n - off));
+        blockTp = juce::jmax (blockTp, processTruePeak (l + off, r + off, juce::jmin (maxBlock, n - off)));
+
+    const double limGain = juce::Decibels::decibelsToGain ((double) apvts.getRawParameterValue ("tplimit")->load());
+    const bool over = blockTp > limGain;
+    if (over && ! tpWasOver)
+        tpOverCount.fetch_add (1);
+    tpWasOver = over;
+
+    // Niveles L/R con caida suave
+    const double decay = std::exp (-(double) n / (0.4 * sr));
+    envL = juce::jmax (pkL, envL * decay);
+    envR = juce::jmax (pkR, envR * decay);
+    levelL = envL > 1.0e-6 ? (float) juce::Decibels::gainToDecibels (envL) : -100.f;
+    levelR = envR > 1.0e-6 ? (float) juce::Decibels::gainToDecibels (envR) : -100.f;
 
     // Publicar lecturas
     samplePeakDb = samplePkHold > 1.0e-6 ? (float) juce::Decibels::gainToDecibels (samplePkHold) : -100.f;
     truePeakDb   = truePkHold   > 1.0e-6 ? (float) juce::Decibels::gainToDecibels (truePkHold)   : -100.f;
 
-    correlation = (float) (sLR / std::sqrt (sLL * sRR + 1.0e-20));
-    width = (float) std::sqrt (sSS / (sMM + sSS + 1.0e-20));
+    const float corr = (float) (sLR / std::sqrt (sLL * sRR + 1.0e-20));
+    correlation = corr;
+    const bool badPhase = corr < -0.3f;
+    if (badPhase && ! phaseWasBad)
+        phaseEvents.fetch_add (1);
+    phaseWasBad = badPhase;
+
+    width = (float) juce::jmin (1.0, 2.0 * sSS / (sMM + sSS + 1.0e-20));
+    balanceDb = (float) juce::jlimit (-12.0, 12.0, 10.0 * std::log10 ((sLL + 1.0e-12) / (sRR + 1.0e-12)));
 
     const double tot = bandE[0] + bandE[1] + bandE[2] + bandE[3];
     for (int k = 0; k < 4; ++k)
@@ -245,7 +332,11 @@ juce::AudioProcessorEditor* MasterMeterProcessor::createEditor()
 
 void MasterMeterProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
-    if (auto xml = apvts.copyState().createXml())
+    auto state = apvts.copyState();
+    for (int k = 0; k < 4; ++k)
+        state.setProperty ("ref" + juce::String (k), (double) bandRef[(size_t) k].load(), nullptr);
+    state.setProperty ("preset", uiPreset.load(), nullptr);
+    if (auto xml = state.createXml())
         copyXmlToBinary (*xml, dest);
 }
 
@@ -253,7 +344,18 @@ void MasterMeterProcessor::setStateInformation (const void* data, int size)
 {
     if (auto xml = getXmlFromBinary (data, size))
         if (xml->hasTagName (apvts.state.getType()))
+        {
             apvts.replaceState (juce::ValueTree::fromXml (*xml));
+            auto st = apvts.state;
+            for (int k = 0; k < 4; ++k)
+            {
+                const juce::String key = "ref" + juce::String (k);
+                if (st.hasProperty (key))
+                    bandRef[(size_t) k] = (float) (double) st.getProperty (key);
+            }
+            if (st.hasProperty ("preset"))
+                uiPreset = (int) st.getProperty ("preset");
+        }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

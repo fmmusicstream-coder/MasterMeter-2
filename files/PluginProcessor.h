@@ -7,11 +7,16 @@
 #include <memory>
 #include <vector>
 
-// Medidor de master: LUFS (BS.1770 / EBU R128), true peak, campo estereo y balance tonal.
+// Medidor de master: LUFS (BS.1770 / EBU R128), true peak, campo estereo, balance tonal y espectro.
 // No modifica el audio.
 class MasterMeterProcessor : public juce::AudioProcessor
 {
 public:
+    static constexpr int scopeSize = 256;
+    static constexpr int specPoints = 240;
+    static constexpr int fftOrder = 12;
+    static constexpr int fftSize = 1 << fftOrder;
+
     MasterMeterProcessor();
     ~MasterMeterProcessor() override = default;
 
@@ -40,11 +45,19 @@ public:
     // Lecturas para la interfaz (escritas en el hilo de audio, leidas en el de GUI)
     std::atomic<float> momentaryLufs { -100.f }, shortTermLufs { -100.f }, integratedLufs { -100.f };
     std::atomic<float> samplePeakDb { -100.f }, truePeakDb { -100.f };
-    std::atomic<float> correlation { 0.f }, width { 0.f };
+    std::atomic<float> levelL { -100.f }, levelR { -100.f };
+    std::atomic<float> correlation { 0.f }, width { 0.f }, balanceDb { 0.f };
     std::array<std::atomic<float>, 4> bandDb;
-    static constexpr int scopeSize = 256;
+    std::array<std::atomic<float>, 4> bandRef; // referencia tonal (dB relativos), cambia con el preset
     std::array<std::atomic<float>, scopeSize * 2> scope;
     std::atomic<int> scopePos { 0 };
+    std::array<std::atomic<float>, specPoints> specNow, specAvg;
+
+    // Avisos
+    std::atomic<int> clipCount { 0 }, tpOverCount { 0 }, phaseEvents { 0 };
+
+    // Estado de la interfaz (se mantiene mientras la sesion esta abierta)
+    std::atomic<int> uiView { 1 }, uiLang { 0 }, specMode { 0 }, uiPreset { 1 };
 
     void requestReset() { resetRequested = true; }
 
@@ -64,7 +77,8 @@ private:
     void computeKWeighting();
     void resetState();
     void endSubBlock();
-    void processTruePeak (const float* l, const float* r, int n);
+    double processTruePeak (const float* l, const float* r, int n);
+    void computeSpectrum();
     static double toLufs (double meanSquare)
     {
         return meanSquare > 1.0e-12 ? -0.691 + 10.0 * std::log10 (meanSquare) : -100.0;
@@ -85,7 +99,8 @@ private:
     std::vector<double> histEnergy;
 
     // Picos
-    double samplePkHold = 0.0, truePkHold = 0.0;
+    double samplePkHold = 0.0, truePkHold = 0.0, envL = 0.0, envR = 0.0;
+    bool inClip = false, tpWasOver = false, phaseWasBad = false;
     std::unique_ptr<juce::dsp::Oversampling<float>> os;
     juce::AudioBuffer<float> scratch;
 
@@ -97,6 +112,13 @@ private:
     juce::dsp::LinkwitzRileyFilter<float> lr1, lr2, lr3;
     double bandE[4] {};
     double bandCoef = 0;
+
+    // Espectro
+    juce::dsp::FFT fft { fftOrder };
+    juce::dsp::WindowingFunction<float> window { (size_t) fftSize, juce::dsp::WindowingFunction<float>::hann, false };
+    std::array<float, fftSize> fftFifo {};
+    std::array<float, fftSize * 2> fftData {};
+    int fftIdx = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MasterMeterProcessor)
 };
